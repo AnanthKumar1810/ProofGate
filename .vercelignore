@@ -10,3 +10,6 @@ render.yaml
 Dockerfile
 *.md
 *.cmd
+
+gemini-*.json
+live_gemini.py

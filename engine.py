@@ -20,6 +20,18 @@ def combine(op, states):
     return next(v for v in ("FBNT" if op == "all" else "TBNF") if v in states)
 
 
+def inactive(d):
+    return (d.get('status') in ('draft','deprecated','revoked') or
+            d.get('policy_status') in ('draft','deprecated','revoked','expired') or
+            (d['kind']=='policy' and d.get('status') in ('expired','pending','denied')) or
+            d['content'].lstrip().casefold().startswith('draft'))
+
+
+def unavailable(d):
+    return (d.get('availability') in ('offline','unavailable') or d.get('available') is False
+            or d.get('status') in ('offline','unavailable'))
+
+
 def normalize(payload):
     packet = payload.get("case", payload)
     docs, seen = [], set()
@@ -30,7 +42,22 @@ def normalize(payload):
                       ('documents',None)]:
         group = packet.get(key, [])
         for item in group if isinstance(group,list) else [group]:
-            d = {**(item.get('metadata') or {}), **item}
+            metadata=item.get('metadata') or {}
+            for name in ('trusted','verified','source','authority','status','available',
+                         'availability','policy_status','transaction_id','order_id','doc_type'):
+                if name in item and name in metadata and digest(item[name])!=digest(metadata[name]):
+                    raise ValueError('Conflicting source metadata')
+            d = {**metadata, **item}
+            for marker in ('status','policy_status','source','authority','doc_type','type','availability'):
+                if marker in d:
+                    if not isinstance(d[marker],str):
+                        raise ValueError('Invalid source marker')
+                    d[marker]=d[marker].strip().casefold()
+            for flag in ('verified','trusted','available'):
+                if flag in d and type(d[flag]) is not bool:
+                    raise ValueError('Invalid trust flag')
+            if 'facts' in d and not isinstance(d['facts'],dict):
+                raise ValueError('Facts must be a mapping')
             uid = d.get('id') or d.get('policy_id') or d.get('record_id')
             if not isinstance(uid,str) or not uid.strip() or uid in seen:
                 raise ValueError('Each source needs a distinct string ID')
@@ -75,33 +102,41 @@ def normalize_rule(rule):
 
 def compile_policy(doc):
     if 'rule' in doc:
-        return normalize_rule(doc['rule'])
+        structured=normalize_rule(doc['rule'])
+        if doc['content'] or 'window_days' in doc or 'refund_window_days' in doc:
+            independent=refund_rule(doc) or domain_rule(doc['content'])
+            if independent is None or digest(independent)!=digest(structured):
+                return None
+        return structured
     return refund_rule(doc) or domain_rule(doc['content'])
 
 
 def extract(d):
     t = d['content'].lower()
     fields = dict(d.get('facts',{}))
+    def observe(key,value):
+        if key in fields and fields[key] is not None and value is not None and digest(fields[key])!=digest(value):
+            raise ValueError('Contradictory values within one record')
+        if value is not None or key not in fields:
+            fields[key]=value
     months=re.fullmatch(r'(?:device )?purchased (\d+) months ago[.]?',t.strip())
     if months:
-        fields.setdefault('months_since_purchase',int(months[1]))
+        observe('months_since_purchase',int(months[1]))
     outage=re.fullmatch(r'verified incident log confirms (\d+(?:\.\d+)?) hours of total outage in [a-z]+[.]?',t.strip())
     if outage:
-        fields.setdefault('verified_outage_hours',float(outage[1]))
+        observe('verified_outage_hours',float(outage[1]))
     for k in ('days_since_purchase','purchase_date','request_date','extension_days','extension_until','extension_covers_request','exception_status'):
         if k in d:
-            fields[k] = d[k]
-    n = number(t,r'(\d+) days? (?:ago|before|since|after)')
-    if n is None:
-        n = number(t,r'(?:request|purchase|order|refund)(?: is| on| at| date)?[ :]+day[ -]?(\d+)')
-    if n is None:
-        n = number(t,r'day[ -]?(\d+) (?:refund|request)')
-    if n is not None and (not re.search('exception|extension',t) or re.search(r'(?:order|purchase|purchased|refund|request)[^.;]{0,32}\d+ days? (?:ago|before|after|since)',t)):
-        fields.setdefault('days_since_purchase',n)
+            observe(k,d[k])
+    for clause in re.split(r'[;!\n]|\.(?!\d)',t):
+        clause=clause.strip()
+        age=re.fullmatch(r'(?:purchase|purchased|order placed|order) (\d+) days? ago|(?:request|refund|order|purchase)(?: is| on| at| date)?[ :]+day[ -]?(\d+)|day[ -]?(\d+) (?:refund|request)',clause)
+        if age:
+            observe('days_since_purchase',int(next(v for v in age.groups() if v)))
     for key,pat in [('purchase_date',r'purchas(?:e|ed)|order'),('request_date',r'request(?:ed)?|evaluation')]:
         m = re.search(r'(?:'+pat+r')(?: date)?[ :]*(?:on )?(\d{4}-\d\d-\d\d)', t)
         if m:
-            fields.setdefault(key,m[1])
+            observe(key,m[1])
     if re.search('exception|extension|register|override',t) or 'exception_status' in fields:
         t = re.sub(r'\bnot expired\b','active',t)
         t = re.sub(r'\bcustomer claim(?:ed|s)[^;.]*[;.]\s*(?=(?:the )?(?:register|exception register))','',t)
@@ -112,15 +147,26 @@ def extract(d):
             fields.pop('extension_until',None)
             fields['exception_status']='absent'
         else:
-            if not re.search(r'approved|verified|confirmed|confirms|active|valid|granted|authorized|authorised|covers',t):
+            # Grants require one complete affirmative clause, including all limits.
+            clauses=[v.strip() for v in re.split(r'[.;!\n]',t) if v.strip()]
+            grant_clauses=[v for v in clauses if re.search(r'\b(?:extension|exception|override|register)\b',v)]
+            affirmative=(r'(?:(?:manager |register )?(?:verified|approved|confirmed|active|valid|granted|authori[sz]ed) (?:extension|exception)'
+                         r'|(?:extension|exception) (?:is )?(?:verified|approved|confirmed|active|valid|granted|authori[sz]ed))'
+                         r' (?:to|until|through|thru|covers?|valid for|up to|for) (?:day )?(?:\d+|\d{4}-\d\d-\d\d)'
+                         r'(?:, (?:active|expires(?: on)? \d{4}-\d\d-\d\d))?')
+            if len(grant_clauses)!=1 or not re.fullmatch(affirmative,grant_clauses[0]):
+                fields.pop('extension_days',None)
+                fields.pop('extension_until',None)
+                fields.pop('extension_covers_request',None)
                 fields.setdefault('exception_status','unknown')
                 return fields
-            end = number(t,r'(?:to|until|through|thru|covers?|valid for|up to) (?:day )?(\d+)\b(?!-)')
+            t=grant_clauses[0]
+            end = number(t,r'(?:to|until|through|thru|covers?|valid for|up to|for) (?:day )?(\d+)\b(?!-)')
             if end is not None:
-                fields.setdefault('extension_days',end)
+                observe('extension_days',end)
             m = re.search(r'(?:until|through|expires(?: on)?) (\d{4}-\d\d-\d\d)',t)
             if m:
-                fields.setdefault('extension_until',m[1])
+                observe('extension_until',m[1])
     return fields
 
 
@@ -132,7 +178,7 @@ def resolve(docs, when):
     active = []
     grants = []
     for d in docs:
-        if d.get('status') in ('draft','deprecated','revoked') or d.get('policy_status') in ('draft','deprecated') or d['content'].lower().startswith('draft'):
+        if inactive(d):
             continue
         if d.get('effective_from') or d.get('expires_on'):
             if not when:
@@ -150,9 +196,13 @@ def resolve(docs, when):
     for d in active:
         if (d['kind'],d['id']) in replaced:
             continue
-        offline = d.get('availability')=='unavailable' or d.get('available') is False or d.get('status')=='unavailable'
+        offline = unavailable(d)
         if d['kind']=='policy':
             policies.append((d['id'],None if offline else compile_policy(d)))
+            continue
+        if d.get('status') in ('expired','denied','pending') and not (
+                any(k.startswith(('exception','extension')) for k in extract(d)) or
+                re.search('extension|exception',d['content'],re.I)):
             continue
         fields = extract(d)
         # Keep explicit and textual observations separate to expose contradictions.
@@ -240,6 +290,11 @@ def evaluate(rule,facts,steps,depth=0):
         for actual,refs in facts.get(key,[]):
             if actual is None:
                 ids.extend(refs)
+                continue
+            if key in ('amount','requested_hours','months_since_purchase','days_since_renewal',
+                       'downtime_minutes','outage_hours','verified_outage_hours','age_months',
+                       'weight_kg','overdue_days','attendees','utilization_percent','score_points') and (
+                       type(actual) not in (int,float) or actual<0):
                 continue
             if (key=='days_since_purchase' and (type(actual)!=int or actual<0)):
                 continue

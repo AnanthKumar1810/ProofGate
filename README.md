@@ -2,6 +2,12 @@
 
 A simulation of company decisions based on supplied evidence. The Python service serves its own interactive decision lab. No API key or database required.
 
+## Version 1.3.3 · Local audit build
+
+Read [AUDIT.md](AUDIT.md) for changes, results, supported policy wording and limits. On Windows use `start.cmd` for the dashboard or `live-gemini.cmd` for the separate 12-case Gemini test. The latter sends fictional data to Google and can incur provider fees. It prompts for a key if needed. No deployment is required.
+
+The dashboard defaults to offline decisions. API clients can pass `?semantic=false` for offline only, omit the parameter for automatic fallback, or use `?semantic=true` to request translation when a model is configured. Check the result mode before counting an inference.
+
 ## Version 1.3.2 · Gemini on Vercel
 
 Serve this folder as a FastAPI project. The root main.py defines app. In the proofgate project open Settings → Environment Variables and add GEMINI_API_KEY as a Production Secret. Use a dedicated Gemini key with a quota. Never write it into the project. A non-empty GEMINI_API_KEY takes priority over all PROOFGATE_* provider settings, including custom base URLs. The Google endpoint and gemini-3.1-flash-lite are fixed in semantic.py. Redeploy after changing the environment.

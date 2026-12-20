@@ -45,3 +45,7 @@ Five regression tests cover both alias directions, structured input, numeric fie
 ## Gemini deployment preparation
 
 The user selected Vercel and Gemini and requested a real inference check. Codex added a server-only GEMINI_API_KEY option, a fixed Gemini endpoint and model, a per-process request cap, and a simulated provider transport test. The provider test checks endpoint, authentication header, response handling and absence of the test key from health and decision responses. Vercel denied project creation during preparation. No live Gemini accuracy or public latency result has been recorded.
+
+## 1.3.3 local validation update
+
+The translation prompt requests whole policy quotes and names canonical fields for supported quantities. The independent parser checks the rule and measurements before evaluation. See semantic.py for the exact prompts. The local runner uses fictional positive and negative pairs. Simulated validation results are recorded separately from any future live run.

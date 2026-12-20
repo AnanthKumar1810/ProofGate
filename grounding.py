@@ -140,9 +140,81 @@ def mandatory(rule,key):
 
 
 def guard_policy(doc,rule,known):
-    if known is not None and rule!=known:
+    if known is None:
+        known=prose_rule(doc['content'])
+    if known is None or rule_shape(rule)!=rule_shape(known):
         raise ValueError('Model changed a recognized policy')
     text=clean(doc['content'])
     for key,pattern in [('unopened',r'\bunopened\b'),('receipt',r'\breceipts?\b')]:
         if re.search(pattern,text) and not mandatory(rule,key):
             raise ValueError('Missing or inverted eligibility condition')
+
+
+# Closed grammar for independent checks of prose beyond the offline parser.
+# Thresholds come from the policy. Evidence values come only from records.
+PROSE_LIMITS = (
+    (r'(?:a )?library renewal is allowed if the book is overdue by at most (\d+) days?', 'overdue_days','lte'),
+    (r'expedited delivery is available for parcels weighing less than (\d+) kg','weight_kg','lt'),
+    (r'issue a completion certificate for scores of at least (\d+) points','score_points','gte'),
+    (r'only gatherings with no more than (\d+) attendees qualify for the small hall','attendees','lte'),
+    (r'a storage rebate requires utilization below (\d+) percent','utilization_percent','lt'),
+    (r'issue a \d+% credit if verified outage exceeds (\d+) hours','outage_hours','gt'),
+)
+
+
+def prose_rule(text):
+    text=clean(text)
+    if text=='refunds require a receipt':
+        return ['receipt','eq',True]
+    if text=='only unopened items qualify':
+        return ['unopened','eq',True]
+    m=re.fullmatch(r'reimburse travel only for claims up to (\d+) with a receipt',text)
+    if m:
+        return {'all':[['amount','lte',int(m[1])],['receipt','eq',True]]}
+    m=re.fullmatch(r'warranty applies if under (\d+) months and no water damage',text)
+    if m:
+        return {'all':[['age_months','lt',int(m[1])],{'not':['water_damage','eq',True]}]}
+    for pattern,key,op in PROSE_LIMITS:
+        m=re.fullmatch(pattern,text)
+        if m:
+            return [key,op,int(m[1])]
+    return None
+
+
+def rule_shape(rule):
+    """Conjunction and disjunction order does not change the required predicates."""
+    if isinstance(rule,list):
+        key,op,v=rule
+        return (key,op,type(v).__name__,v)
+    (op,children),=rule.items()
+    if op=='not':
+        return (op,rule_shape(children))
+    return (op,tuple(sorted((rule_shape(child) for child in children),key=repr)))
+
+
+MEASURES={
+    'amount':r'(?:claim |expense )?amount(?: is| was|:)? (\d+(?:\.\d+)?)',
+    'age_months':r'purchase age (\d+) months?',
+    'overdue_days':r'(?:the )?book is overdue by (\d+) days?',
+    'weight_kg':r'shipment weight is (\d+(?:\.\d+)?) kg',
+    'score_points':r'final examination score was (\d+(?:\.\d+)?) points',
+    'attendees':r'attendance confirmed at (\d+) (?:people|attendees)',
+    'utilization_percent':r'measured utilization was (\d+(?:\.\d+)?) percent',
+    'requested_hours':r'(?:access )?requested for (\d+) hours?',
+    'days_since_renewal':r'(?:subscription )?renewed (\d+) days? ago',
+    'downtime_minutes':r'(?:downtime|outage) (?:was |lasted )?(\d+) minutes?',
+    'outage_hours':r'verified outage (?:was |lasted )?(\d+(?:\.\d+)?) hours?',
+}
+
+
+def measurements(text):
+    values={}
+    for clause in re.split(r'[;!\n]|\.(?!\d)',text):
+        for name,pattern in MEASURES.items():
+            m=re.fullmatch(pattern,clean(clause))
+            if m:
+                val=float(m[1]) if '.' in m[1] else int(m[1])
+                if name in values and val!=values[name]:
+                    raise ValueError('Conflicting measurements')
+                values[name]=val
+    return values

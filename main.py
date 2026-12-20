@@ -6,9 +6,9 @@ from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse
 from engine import decide
-from semantic import process,verify,enabled,provider,reproduce,eligible,normalize
+from semantic import unique_object,process,verify,enabled,provider,reproduce,eligible,normalize
 
-app = FastAPI(title='ProofGate',version='1.3.2')
+app = FastAPI(title='ProofGate',version='1.3.3')
 origins=[x.strip() for x in os.getenv('PROOFGATE_ORIGINS','').split(',') if x.strip()]
 if origins:
     app.add_middleware(CORSMiddleware,allow_origins=origins,allow_methods=['POST','GET'],
@@ -43,7 +43,7 @@ async def bounded(request: Request,call_next):
             if len(buf)>524288:
                 return JSONResponse({'detail':'Maximum 512 KiB'},413)
         try:
-            obj=json.loads(buf)
+            obj=json.loads(buf,object_pairs_hook=unique_object)
             json.dumps(obj,allow_nan=False,ensure_ascii=False).encode()
             if not isinstance(obj,dict):
                 raise ValueError()
@@ -58,10 +58,12 @@ schema={'requestBody':{'required':True,'content':{'application/json':{'schema':{
 
 @app.post('/api/deception-challenge',openapi_extra=schema)
 @app.post('/api/v1/decide',openapi_extra=schema)
-async def decision(request:Request, semantic:bool=False):
+async def decision(request:Request, semantic:bool | None=None):
     try:
         async with asyncio.timeout(24):
-            return await process(request.state.packet,force=semantic)
+            if semantic is False:
+                return decide(request.state.packet)
+            return await process(request.state.packet,force=bool(semantic))
     except TimeoutError:
         raise HTTPException(504,'Decision deadline exceeded')
 
